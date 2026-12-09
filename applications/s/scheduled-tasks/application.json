@@ -3,7 +3,7 @@
   "name": "Scheduled Tasks",
   "description": "Wake the agent in the same project chat at a specific time",
   "category": "productivity",
-  "version": "5",
+  "version": "6",
   "icon": "clock",
   "scopes": [
     "project",
