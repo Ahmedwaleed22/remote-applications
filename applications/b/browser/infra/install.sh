@@ -5,8 +5,6 @@ set -euo pipefail
 # Installs the pinned Chrome for Testing build, and an
 # unprivileged `browser` user so Chromium runs with its sandbox enabled.
 
-CHROME_VERSION=156.0.8078.80
-VENDOR_URL=https://github.com/futrx-com/remote.futrx/releases/download/vendors-browser-156.0.8078.80-pw-1.60.0
 INSTALL_DIR=/opt/remote-browser
 APP_DIR=/opt/remote-browser
 STATE_DIR=/workspace/.browser
@@ -15,18 +13,16 @@ BROWSER_USER=browser
 /usr/bin/node -e 'if (typeof WebSocket !== "function") process.exit(1)'
 
 case "$(uname -m)" in
-  x86_64)
-    CFT_PLATFORM=linux64
-    CHROME_ARCHIVE=chrome-linux64
-    CHROME_SHA=b711c720f774be355197f32edf37e0651418ba036d92446ee2da19ac017540a7
-    ;;
-  aarch64|arm64)
-    CFT_PLATFORM=linux-arm64
-    CHROME_ARCHIVE=chrome-linux-arm64
-    CHROME_SHA=1f496a826c9ba4d6a5f5bf2de686145fe718528c2cc3dbeb96b5893b89653724
-    ;;
+  x86_64) CFT_PLATFORM=linux64 ;;
+  aarch64|arm64) CFT_PLATFORM=linux-arm64 ;;
   *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
+
+pins="${APP_PACKAGE_DIR:?}/infra/chrome.json"
+CHROME_ARCHIVE="chrome-$CFT_PLATFORM"
+CHROME_VERSION="$(/usr/bin/node -p 'require(process.argv[1]).version' "$pins")"
+CHROME_SHA="$(/usr/bin/node -p 'require(process.argv[1]).sha256[process.argv[2]]' "$pins" "$CFT_PLATFORM")"
+VENDOR_URL="https://github.com/futrx-com/remote-applications/releases/download/browser-chrome-$CHROME_VERSION"
 
 chrome_installed() {
   [ -x "$INSTALL_DIR/chrome/chrome" ] &&

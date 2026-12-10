@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Make the installer's fallback available before publishing the Browser package.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+pins=applications/b/browser/infra/chrome.json
+version=$(jq -er '.version | select(test("^[0-9]+(\\.[0-9]+){3}$"))' "$pins")
+tag="browser-chrome-$version"
+
+release_id() { gh release view "$tag" --json databaseId --jq '.databaseId'; }
+if ! id=$(release_id); then
+    gh release create "$tag" --draft --target "${GITHUB_SHA:?}" --title "Chrome for Testing $version" \
+        --notes 'Verified Linux archives for the Browser marketplace application.'
+    id=$(release_id)
+fi
+release=$(gh api "repos/{owner}/{repo}/releases/$id")
+draft=$(jq -r '.draft' <<<"$release")
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+
+for platform in linux64 linux-arm64; do
+    name="chrome-$platform.zip"
+    sha=$(jq -er --arg platform "$platform" '.sha256[$platform] | select(test("^[a-f0-9]{64}$"))' "$pins")
+    if jq -e --arg name "$name" --arg digest "sha256:$sha" \
+        'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)' <<<"$release" >/dev/null; then
+        continue
+    fi
+    if [[ "$draft" != true ]]; then
+        echo "Published release $tag is missing the verified archive $name" >&2
+        exit 1
+    fi
+    curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o "$stage/$name" \
+        "https://storage.googleapis.com/chrome-for-testing-public/$version/$platform/$name"
+    (cd "$stage" && printf '%s  %s\n' "$sha" "$name" | sha256sum --check)
+    gh release upload "$tag" "$stage/$name" --clobber
+done
+
+if [[ "$draft" == true ]]; then
+    gh release edit "$tag" --draft=false --latest=false
+fi

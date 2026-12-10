@@ -9,6 +9,7 @@ test("shipped installer payload matches the reviewable source files", () => {
   const entries = execFileSync("tar", ["-tzf", payload], { encoding: "utf8" }).trim().split("\n");
   assert.deepEqual(entries, [
     "infra/browser-up.sh",
+    "infra/chrome.json",
     "infra/cli.mjs",
     "infra/open-url.mjs",
     "infra/profile-preferences.mjs",

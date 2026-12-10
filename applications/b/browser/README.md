@@ -101,6 +101,15 @@ namespaces are disabled), the launcher logs the reason to
 `touch /workspace/.browser/allow-no-sandbox` then starts Chromium
 without the sandbox; do this only where the container is the sole boundary.
 
+## Updating Chrome
+
+Set the Chrome for Testing version and both Linux archive SHA-256 values in
+[infra/chrome.json](infra/chrome.json), run `bash infra/build-payload.sh` from
+the Browser directory, and bump the Browser version in `application.json`.
+Before publishing Browser, the marketplace release workflow verifies or creates
+the `browser-chrome-<version>` mirror. The installer checks the same digest
+whether it downloads from Google or falls back to the marketplace mirror.
+
 ## Lifecycle
 
 Remote supervises the service as `remote-browser.service`, listening on port
