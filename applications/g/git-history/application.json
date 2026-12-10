@@ -1,0 +1,18 @@
+{
+  "id": "git-history",
+  "name": "Git History",
+  "description": "Review commits and patches in a project workspace and switch a repository to an earlier commit.",
+  "category": "development",
+  "version": "1",
+  "icon": "clock",
+  "scopes": ["project", "global"],
+  "uninstall": "infra/uninstall.sh",
+  "backend": {
+    "timeoutMs": 120000,
+    "background": true
+  },
+  "ui": {
+    "entry": "scripts/main.js",
+    "styles": ["style/history.css"]
+  }
+}
