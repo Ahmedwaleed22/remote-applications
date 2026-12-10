@@ -70,6 +70,11 @@ jobs:
         with:
           name: packages
           path: dist/
+      - name: Publish pinned Chrome archives for Browser
+        if: contains(format(' {0} ', needs.build.outputs.apps), ' browser ')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/publish-browser-chrome
       - env:
           GH_TOKEN: ${{ github.token }}
           INDEX_SIGNING_KEY: ${{ secrets.INDEX_SIGNING_KEY }}

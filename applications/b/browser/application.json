@@ -3,7 +3,7 @@
   "name": "Browser",
   "description": "Share Chromium tabs and site sign-ins with your project and its agents.",
   "category": "development",
-  "version": "0.6.7",
+  "version": "0.6.8",
   "icon": "globe",
   "scopes": [
     "project",
