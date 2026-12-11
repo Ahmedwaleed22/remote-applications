@@ -4,7 +4,7 @@ A lightweight text editor app for [Remote](https://github.com/futrx-com/remote.f
 
 ## Install
 
-Install Scratch Tab from the marketplace, then start it in your project. Administrators can also use **Applications → Scratch Tab card → Updates**. An update icon also appears in the chat toolbar when a newer version is available; click it to open the same updater. Background checks run when opening a chat and hourly while it remains open, with recent results reused between chats. The icon is shown only to administrators. The updater also checks GitHub when opened and every six hours while open. GitHub release results may be cached for up to one hour. Click **Update** to install a newer stable release; updating replaces Scratch Tab across all projects on the server. Save work in other tabs first. Unsaved Scratch Tab drafts in this tab block installation and refresh. Failed project upgrades are reported without refreshing. Manual ZIP uploads remain available.
+Install Scratch Tab from the marketplace, then start it in your project. Updates arrive through the marketplace.
 
 ## Open a file
 
@@ -63,14 +63,14 @@ Stopping or uninstalling Scratch Tab keeps your workspace files.
 | Part | What it does |
 | --- | --- |
 | `backend/container/` | Go command built in the project container as `/usr/local/bin/scratch-tab`. Reads, lists and saves files inside `/workspace`, and runs `git` for Source Control, including commit, pull and push with the container's credentials. |
-| `backend/` | Host backend that runs that command through `lxc exec`, and checks for updates. |
+| `backend/` | Host backend that runs that command through `lxc exec`. |
 | `ui/` | Prebuilt browser bundle and styles loaded into Remote's page. |
 
-**Network access:** the built-in updater contacts GitHub for the latest stable release of [Ahmedwaleed22/scratch-tab-remote-application](https://github.com/Ahmedwaleed22/scratch-tab-remote-application), checks the ZIP against the digest GitHub reports, and offers it to administrators to install. Those releases are not reviewed by this marketplace. Source Control's Fetch, Pull and Push contact the repository's own remotes.
+**Network access:** the application makes no requests of its own to outside services. Source Control's Fetch, Pull and Push contact the repository's own remotes. Images with external links in a Markdown preview load from their hosts.
 
 ## Source
 
-`ui/` is the minified output of `npm ci && npm run build` at [commit 5871fe2](https://github.com/Ahmedwaleed22/scratch-tab-remote-application/tree/5871fe27352ec15a14b39a4f662f521aeaa1717a), where the TypeScript source and tests live. Third-party notices are in `ui/licenses/THIRD-PARTY.txt`.
+`ui/` is the minified output of `npm ci && npm run build` at [commit 894f3f8](https://github.com/Ahmedwaleed22/scratch-tab-remote-application/tree/894f3f8f034f93357832c4216f05b8a2e3178b72), where the TypeScript source and tests live. Third-party notices are in `ui/licenses/THIRD-PARTY.txt`.
 
 ## License
 

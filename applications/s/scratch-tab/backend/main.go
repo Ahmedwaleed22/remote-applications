@@ -8,6 +8,5 @@ import (
 )
 
 func main() {
-	github := clients.NewGitHub()
-	rpc.Serve(transport.New(services.Files{Run: clients.RunFileCommand}, services.NewUpdates(github.Get)))
+	rpc.Serve(transport.New(services.Files{Run: clients.RunFileCommand}))
 }
