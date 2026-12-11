@@ -1,0 +1,2 @@
+/* Scratch Tab — Preact, Highlight.js, Markdown-it, Mermaid. See ui/licenses/THIRD-PARTY.txt. */
+import{_ as s}from"./chunk-MQULVGG5.js";import{h as e}from"./chunk-NGAY6Q75.js";import{a as n}from"./chunk-FLTI6MWX.js";var a=n(t=>{let{securityLevel:c}=s(),o=e("body");if(c==="sandbox"){let m=e(`#i${t}`).node()?.contentDocument??document;o=e(m.body)}return o.select(`#${t}`)},"selectSvgElement");export{a};

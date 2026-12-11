@@ -1,0 +1,22 @@
+{
+  "id": "scratch-tab",
+  "name": "Scratch Tab",
+  "description": "Read and edit small workspace text files in movable windows, with Markdown and Mermaid previews.",
+  "category": "development",
+  "version": "0.9.0",
+  "icon": "code",
+  "scopes": [
+    "project",
+    "global"
+  ],
+  "ui": {
+    "entry": "scripts/main.js",
+    "styles": [
+      "style/scratch.css"
+    ]
+  },
+  "backend": {
+    "access": "registered",
+    "timeoutMs": 120000
+  }
+}
