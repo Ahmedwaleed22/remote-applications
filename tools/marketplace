@@ -33,9 +33,6 @@ published() {
 }
 all_ids() { find applications -mindepth 2 -maxdepth 2 -type d -printf '%f\n' | sort; }
 
-# Application ids touched by the given paths.
-ids_in() { sed -nE 's#^applications/[^/]/([^/]+)/.*#\1#p' | sort -u; }
-
 # Load a staged catalog (<dir>/applications/<id>) through Remote's own loader.
 # Remote ships cmd/validate-catalog for this. Cores from before it existed are
 # checked through the program this tool generated until then; drop that
@@ -197,9 +194,8 @@ reject_pr() {
 cmd_check_pr() {
 	local base=$1 ids ancestor
 	ancestor=$(git merge-base "$base" HEAD)
-	# Scan every application, including on guardrail-only PRs and removals.
-	ARCHITECTURE_BASE="$ancestor" architecture
-	ids=$(git diff --no-renames --name-only "$base"...HEAD | ids_in)
+	# The checker uses the merge-base diff for both the scan and test selection.
+	ids=$(ARCHITECTURE_BASE="$ancestor" architecture --pr)
 	[ -n "$ids" ] || { echo "No application changed."; return; }
 	(($(wc -l <<<"$ids") == 1)) || reject_pr "A pull request may change only one application. Split these changes into separate PRs for $(paste -sd ' ' <<<"$ids")."
 	[ -d "$(app_dir "$ids")" ] || { echo "$ids is being removed; nothing to validate."; return; }

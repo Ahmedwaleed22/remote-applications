@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { report } from "./report.mjs";
 import { checkSuites } from "./coverage.mjs";
 import { checkTestLayout } from "./application/test-layout.mjs";
@@ -153,7 +153,73 @@ export function compare(problems, baseline, id) {
   return { fresh, stale, kept };
 }
 
+// Keep both sides of a rename so a cross-app move still hits the PR limit.
+// The entire changed package supplies context for imports, missing tests and
+// deleted files. No unrelated package should contribute to a PR report.
+function checkPullRequest(base) {
+  const changes = execFileSync(
+    "git",
+    [
+      "diff",
+      "--no-renames",
+      "--name-status",
+      "-z",
+      base,
+      "HEAD",
+      "--",
+      "applications",
+    ],
+    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+  ).split("\0");
+  const ids = new Set();
+  const problems = [];
+  for (let i = 0; i + 1 < changes.length; i += 2) {
+    const status = changes[i],
+      file = changes[i + 1];
+    const [, group, id, child] = file.split("/");
+    if (!child || !idPattern.test(id) || group !== id[0]) {
+      if (status !== "D")
+        problems.push({ file, rule: "location", line: 1, code: file });
+      continue;
+    }
+    ids.add(id);
+  }
+
+  // A removed package has no remaining source. Multi-app submissions are
+  // rejected separately by the marketplace command, before running tests.
+  const [id] = ids;
+  if (ids.size === 1 && existsSync(`applications/${id[0]}/${id}`)) {
+    console.error(`Checking architecture for ${id}`);
+    for (const problem of scan(id)) problems.push(problem);
+  }
+
+  const baseline = JSON.parse(read(baselineFile));
+  // The rollout PR introduces the first baseline. All later PRs can only shrink it.
+  if (
+    execFileSync("git", ["ls-tree", "--name-only", base, "--", baselineFile], {
+      encoding: "utf8",
+    }).trim()
+  ) {
+    const previous = execFileSync("git", ["show", base + ":" + baselineFile], {
+      encoding: "utf8",
+    });
+    for (const p of compare(baseline, JSON.parse(previous)).fresh)
+      problems.push({
+        file: baselineFile,
+        rule: "baseline",
+        code: p.file + " " + p.rule,
+        fix: "Remove the new exception and fix the source instead.",
+      });
+  }
+  report(problems);
+  console.error("PR architecture:", problems.length, "failure(s).");
+  // stdout is the package list consumed by tools/marketplace check-pr.
+  for (const name of [...ids].sort()) console.log(name);
+}
+
 function main(args) {
+  if (args.length === 1 && args[0] === "--pr" && process.env.ARCHITECTURE_BASE)
+    return checkPullRequest(process.env.ARCHITECTURE_BASE);
   const all = args.includes("--all"),
     prune = args.includes("--prune");
   const ids = args.filter((arg) => !["--all", "--prune"].includes(arg));
@@ -175,25 +241,6 @@ function main(args) {
         code: p.file + " " + p.rule,
         fix: "Run tools/marketplace architecture --prune to remove this resolved exception.",
       });
-  const base = process.env.ARCHITECTURE_BASE;
-  // The rollout PR introduces the first baseline. All later PRs can only shrink it.
-  if (
-    base &&
-    execFileSync("git", ["ls-tree", "--name-only", base, "--", baselineFile], {
-      encoding: "utf8",
-    }).trim()
-  ) {
-    const previous = execFileSync("git", ["show", base + ":" + baselineFile], {
-      encoding: "utf8",
-    });
-    for (const p of compare(baseline, JSON.parse(previous)).fresh)
-      failures.push({
-        file: baselineFile,
-        rule: "baseline",
-        code: p.file + " " + p.rule,
-        fix: "Remove the new exception and fix the source instead.",
-      });
-  }
   report(failures);
   if (all)
     for (const p of problems)

@@ -75,7 +75,7 @@ You can leave `.core` sparse.
 
 ## Check a pull request
 
-CI runs the full catalog check. To reproduce it locally in a full marketplace
+CI checks the application touched by the PR. To reproduce it in a full marketplace
 checkout, fetch the base branch and run `tools/marketplace check-pr origin/main`.
 In a fork, use the upstream base ref and remember that published version tags
 are queried on origin. Use `tools/marketplace check <id>` for uncommitted changes.

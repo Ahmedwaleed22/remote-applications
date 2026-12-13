@@ -16,7 +16,7 @@ defines the platform contract. These guides define conventions for this marketpl
 
 Use [Git sparse checkout](setup/README.md#work-on-one-application) to fetch
 just your app and its development tools. Include the app id in local checks
-and when pruning. CI checks the full catalog.
+and when pruning. PR checks select the changed application from the Git diff.
 
 ## Where tests live
 
@@ -73,10 +73,17 @@ that PR.
 The workflow checks the merged result against the base commit. To reproduce
 the validation locally in a full checkout, use `tools/marketplace check-pr origin/main`
 with committed changes and a [disposable Remote checkout](setup/README.md).
-It scans the entire catalog, including on tooling changes. It rejects changes
-to multiple apps and reused release versions. For a changed app it runs the
-loader, Go checks, UI tests and coverage. CI enables Chromium and also runs
-the guardrail, reporter and QA workflow tests.
+The merge-base diff selects the application to check. A PR changing Terminal
+checks the entire Terminal package, including dependencies and required files
+that a deletion could break. Findings from other apps stay out of the report.
+A new app is checked in full. Tooling-only changes and complete app removals
+skip application validation and still produce a report.
+
+PRs cannot add baseline exceptions, change multiple apps or reuse published
+versions. A move between applications counts as a change to both. CI runs
+the loader, Go checks, UI tests with Chromium and coverage for the selected
+app. The guardrail, reporter and QA workflow tests run on every PR.
+Use `tools/marketplace architecture --all` for a separate catalog audit.
 
 The [reporter](../.github/workflows/ci-report.yml) runs on a separate runner
 using code from `main`. Same-repository PRs invoke it directly and use a

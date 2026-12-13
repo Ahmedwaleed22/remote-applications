@@ -152,12 +152,66 @@ test("check-pr rejects a manually added allowance even when no app changed", (t)
     );
   assert.deepEqual(
     run("check-pr HEAD", 1).map((p) => p.rule),
-    ["strict-shell", "baseline"],
+    ["baseline"],
   );
   app("infra/install.sh", "#!/bin/bash\nset -euo pipefail\n");
   assert.equal(run("architecture", 1)[0].rule, "stale");
   assert.deepEqual(run("architecture demo --prune", 0), []);
   assert.deepEqual(run("check-pr HEAD", 0), []);
+});
+
+test("PR validation isolates the changed app and still checks package dependencies", (t) => {
+  const { app, put, git, run } = fixture(t);
+  // A sibling in the same letter directory has a pre-existing violation.
+  put("applications/d/desk/README.md", "");
+  put(
+    "applications/d/desk/application.json",
+    JSON.stringify({ id: "desk", version: "1" }),
+  );
+  git("init", "-q");
+  git("remote", "add", "origin", ".");
+  const commit = () => {
+    git("add", "applications", "README.md");
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "-qm",
+      "test",
+    );
+  };
+  put("README.md", "Base");
+  commit();
+  put("README.md", "Tooling only");
+  commit();
+  assert.deepEqual(run("check-pr HEAD^", 0), []);
+  assert.equal(run("architecture", 1)[0].file, "applications/d/desk/README.md");
+
+  // A missing suite is reported against an unchanged source file.
+  git("rm", "applications/d/demo/tests/ui/scripts/main.test.mjs");
+  commit();
+  assert.deepEqual(
+    run("check-pr HEAD^", 1).map((p) => [p.file, p.rule]),
+    [["applications/d/demo/ui/scripts/main.js", "ui-coverage"]],
+  );
+  git("rm", "-r", "applications/d/demo");
+  commit();
+  assert.deepEqual(run("check-pr HEAD^", 0), []);
+
+  app("application.json", JSON.stringify({ id: "demo", version: "2" }));
+  app("README.md", "New application");
+  app("infra/install.sh", "#!/bin/bash\n");
+  commit();
+  assert.deepEqual(
+    run("check-pr HEAD^", 1).map((p) => [p.file, p.rule]),
+    [["applications/d/demo/infra/install.sh", "strict-shell"]],
+  );
+
+  put("applications/x/demo/README.md", "Wrong directory");
+  commit();
+  assert.equal(run("check-pr HEAD^", 1)[0].rule, "location");
 });
 
 test("sparse checks preserve exceptions for omitted applications", (t) => {
@@ -656,6 +710,8 @@ test("each build needs tests, and a Chromium harness cannot replace UI units", (
 
 test("full checks reject untested new code, including untracked UI modules and committed PRs", (t) => {
   const { app, put, run, git } = fixture(t);
+  // A broken sibling must not block the changed app's coverage check.
+  put("applications/o/other/README.md", "");
   // A local loader stub keeps this fixture independent of a Remote checkout.
   put(".core/backend/go.mod", "module fixture.test/backend\n\ngo 1.22\n");
   put(
