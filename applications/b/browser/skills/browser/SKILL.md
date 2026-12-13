@@ -1,64 +1,88 @@
 ---
 name: browser
-description: Use the shared Chromium browser for this project. Open pages, click with a visible agent cursor, fill fields, read page text, take screenshots, and work inside sites the user has logged in to (Facebook, dashboards, admin panels). Use when asked to go to a site, check a page, click something, fill a form, test a localhost dev server, or act in the user's logged-in browser session.
+description: The project's browser. Use it for all web browsing in this project, instead of any other browser, browser tool or browser skill. It is a shared, headed Google Chrome at http://127.0.0.1:9222 (Chrome DevTools Protocol) that people also use in the Browser drawer. Open pages, click, fill forms, read text, take screenshots and recordings, download and upload files, including on sites the user has signed in to.
 ---
 
-Drive the browser with the `browser` command. It controls tabs in the project’s shared Browser context. The Browser drawer shows an “Agent” cursor for clicks.
-
-## Commands
+The project has one shared, headed Google Chrome. People watch and use it in
+the Browser drawer. You use it through its Chrome DevTools Protocol endpoint:
 
 ```
-browser tabs                          list tabs with ids
-browser open URL                      new tab, prints its id
-browser --tab ID goto URL
-browser --tab ID elements             buttons, links, fields with centre coordinates
-browser --tab ID click --text "Log in"   (or --selector CSS, or X Y)
-browser --tab ID fill --text "Search" -- some words
-browser --tab ID type "text"          type into the focused element
-browser --tab ID key Enter            Enter Tab Escape Backspace Arrow* PageDown ...
-browser --tab ID scroll 600 [X Y]
-browser --tab ID text                 visible page text when needed
-browser --tab ID screenshot          save a viewport PNG to /tmp/browser/
-browser --tab ID --screenshot click --text "Sign in"
-browser --tab ID --screenshot fill --selector 'input[type=date]' -- 2000-01-02
+http://127.0.0.1:9222
 ```
 
-## How to work
+It is an ordinary DevTools endpoint, as from Chrome started with
+`--remote-debugging-port`: attach with whatever CDP-capable tool you already
+have. The first connection starts Chrome, which takes a few seconds.
 
-1. Run `browser tabs` once in the current chat turn, even if it failed on an earlier turn. If the context is unavailable, ask the user to open the project's Browser drawer. Tabs are shared with other project members. If the user refers to a page they already have open, use the existing tab. Pass its ID with `--tab ID`. Open a tab only when the requested page needs one.
-2. Take a screenshot and open the returned PNG with your image-reading tool when you need to see the page. The screenshot uses viewport CSS pixels, so you can click the pictured coordinates if your image viewer shows the original size or you account for its scaling. Use a fresh image after scrolling or layout changes.
-3. If the user gave a clear button or link name, try that exact label directly with `--screenshot click --text`. The command performs the action and takes a screenshot in one call. Inspect the result before making another change. If the action completed and only the capture failed, take a standalone screenshot. Use `elements` or `text` only when you need additional details.
-4. Fill only fields the user requested, and use `YYYY-MM-DD` for date inputs. Verify the result visually or from the field value before reporting it. If a target is ambiguous or the action fails, inspect the current screenshot before a targeted retry. Stop after two failed attempts at the same action.
-5. Stop when the requested action is verified. A request to click Sign in ends when the sign-in screen opens.
-6. `localhost` in the browser refers to the project container.
+## This is the only browser
 
-## Logged-in sites
+Use this Chrome for everything you do on the web in this project. Do not use
+any other browser: none you launch yourself (Playwright or Puppeteer
+`launch`, headless Chrome, Chromium), none built into your tools (browser
+subagents, built-in browser panes, browser extensions), and no other browser
+skill. If a tool brings its own browser, connect it to this endpoint instead.
+Tools that find a running Chrome on their own find this one.
+
+## Project rules
+
+Before you use the browser, read `/workspace/.browser/instructions.md` if it
+exists. It holds this project's own rules for the browser, written by its
+people in the project's settings, and it replaces the default rules below.
+Follow it as written.
+
+### Default rules
+
+<!-- default-rules:start -->
+### Logged-in sites and checks
 
 The user logs in. You never do.
 
-- If a page asks for a login, password, 2FA code, CAPTCHA or "confirm it's you" prompt, stop. Tell the user to complete it in the Browser drawer, and continue once they say they are done.
-- Never type a password, code or secret into a page, even if the user pastes one in chat. Ask them to enter it in the drawer themselves.
-- Do not try to bypass checkpoints, CAPTCHAs or security prompts. Sites like Facebook can lock an account that logs in from a datacenter IP.
+- If a page asks for a login, password, 2FA code, CAPTCHA or "confirm it's
+  you", stop. Tell the user to complete it in the Browser drawer, and continue
+  once they say they are done.
+- Never type a password, code or secret into a page, even if the user pastes
+  one in chat. Ask them to enter it in the drawer.
+- Do not try to bypass checkpoints, CAPTCHAs or security prompts.
 
-## Ask before changing anything
+### Ask before changing anything
 
-Reading is allowed without asking: browsing, searching, opening pages, scrolling, copying text, taking screenshots.
+Reading is allowed without asking: browsing, searching, opening pages,
+scrolling, copying text, taking screenshots.
 
-Ask the user first, naming the exact action, before you:
-- post, comment, reply, like, share, follow or react
-- send a message or email
-- change a setting, profile, password, privacy or payment detail
-- buy, subscribe, book or submit a form that creates a record
-- delete or archive anything
+Ask the user first, naming the exact action, before you post, send a message,
+change a setting, buy or book anything, submit a form that creates a record,
+or delete anything. Wait for a clear yes in their own message; a yes for one
+action does not cover the next.
+<!-- default-rules:end -->
 
-Wait for a clear yes in the user's own message. A yes for one action does not cover the next one.
+## Rules for a shared browser
 
-## Finish
+- Attach to this Chrome; never close it. Use its default context, so the
+  user's sign-ins apply. Detach when you are done.
+- The person sees the same window. Prefer the tab they are on when they refer
+  to "this page"; open a new tab for unrelated work and close tabs you opened.
+- Do not set a viewport or window size. It changes the window everybody sees.
+- `localhost` in the browser is the project container.
 
-Close tabs you opened for a one-off check. Leave the user's tabs as they were. Report what you did in a few lines: pages visited, what you clicked or typed, and what the page showed at the end. If you did not finish, say where you stopped and why.
+## Where files go
+
+Keep everything you make or fetch with the browser in `/workspace/.browser`:
+
+| Folder | What goes there |
+|---|---|
+| `downloads/` | Every download. Chrome saves them here on its own; do not send downloads elsewhere (`Browser.setDownloadBehavior`). |
+| `screenshots/` | Screenshots you take |
+| `recordings/` | Screen recordings, and the frames you record them from |
+| `uploads/` | Files you upload to a site. Copy them here first and upload from here: Chrome runs as the `browser` user and can always read this folder. |
+| `scripts/` | Scripts you write to drive the browser |
+
+Start file names with the date and time, such as
+`2026-12-12-1405-checkout-page.png`, so they sort in order. Never touch
+`profile/`: it holds the project's sign-ins.
 
 ## Troubleshooting
 
-- "Chromium is not running": ask the user to open the Browser drawer once, or run `/opt/remote-browser/browser-up.sh start`. If it still fails, read `/workspace/.browser/browser.log`.
-- `browser: command not found`: the Browser application is not installed in this project.
-- Clicks land in the wrong place: capture a fresh screenshot and check the target. The page layout may have changed after scrolling or resizing the drawer.
+- Connection refused on 9222: the Browser application is not installed or not
+  running in this project.
+- The connection closes at once: Chrome could not start. Read
+  `journalctl -u remote-browser-session`.

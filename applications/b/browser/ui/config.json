@@ -1,0 +1,19 @@
+{
+  "drawer": {
+    "defaultWidth": 720,
+    "minWidth": 320
+  },
+  "display": {
+    "resizeToDrawer": true,
+    "scaleToFit": true
+  },
+  "reconnect": {
+    "firstDelayMs": 1000,
+    "maxDelayMs": 30000
+  },
+  "touch": {
+    "wheelStepPixels": 108,
+    "tapSlopPixels": 10,
+    "flingFriction": 0.94
+  }
+}

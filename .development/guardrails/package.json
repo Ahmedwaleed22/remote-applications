@@ -1,0 +1,11 @@
+{
+  "name": "marketplace-guardrails",
+  "private": true,
+  "dependencies": {
+    "acorn": "8.19.2",
+    "acorn-walk": "8.3.5",
+    "css-tree": "3.2.1",
+    "jsdom": "26.1.0",
+    "parse5": "8.1.1"
+  }
+}

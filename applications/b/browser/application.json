@@ -1,46 +1,28 @@
 {
   "id": "browser",
   "name": "Browser",
-  "description": "Share Chromium tabs and site sign-ins with your project and its agents.",
+  "description": "A headed Google Chrome shared by the project: people use it in a drawer, agents over CDP.",
   "category": "development",
-  "version": "0.6.8",
+  "version": "0.7.0",
   "icon": "globe",
   "scopes": [
     "project",
     "global"
   ],
+  "preinstall": "infra/preinstall.sh",
   "uninstall": "infra/uninstall.sh",
-  "env": [
-    {
-      "key": "BROWSER_ACCESS_TOKEN",
-      "label": "Access token (leave blank to generate one)",
-      "secret": true,
-      "generate": "password"
-    }
-  ],
   "service": {
     "name": "remote-browser",
     "description": "Browser",
     "command": [
-      "/usr/bin/node",
-      "/opt/remote-browser/server.mjs"
+      "/usr/local/bin/remote-browser",
+      "serve"
     ],
     "restart": "on-failure",
-    "restartSec": 2,
-    "environment": [
-      {
-        "key": "BROWSER_ACCESS_TOKEN_B64",
-        "fromEnv": "BROWSER_ACCESS_TOKEN",
-        "encoding": "base64"
-      }
-    ]
+    "restartSec": 2
   },
   "socket": {
     "port": 8856
-  },
-  "backend": {
-    "background": true,
-    "timeoutMs": 30000
   },
   "ui": {
     "entry": "scripts/main.js",

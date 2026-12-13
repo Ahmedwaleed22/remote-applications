@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Marketplace tooling shared by CI and contributors.
 #
+#   tools/marketplace architecture [id] [--all] [--prune] [--coverage]
 #   tools/marketplace check <id>...          validate applications
 #   tools/marketplace check-pr <base-ref>    validate what a pull request changes
+#   tools/marketplace ci-pr <number|--all>  queue GitHub validation for open PRs targeting main
 #   tools/marketplace plan [<id>]            print applications whose current version is unpublished
 #   tools/marketplace package <id> <dir>     build <id>-<version>.zip and its index entry
 #   tools/marketplace publish <dir>          sign the index and create the releases
@@ -20,13 +22,51 @@ MAX_ZIP=$((64 * 1024 * 1024))
 die() { echo "error: $*" >&2; exit 1; }
 app_dir() { echo "applications/${1:0:1}/$1"; }
 version() { jq -er .version "$(app_dir "$1")/application.json"; }
-published() { git ls-remote --exit-code --tags origin "refs/tags/$1@$(version "$1")" >/dev/null; }
+published() {
+	local status=0
+	git ls-remote --exit-code --tags origin "refs/tags/$1@$(version "$1")" >/dev/null || status=$?
+	case $status in
+		0) return 0 ;;
+		2) return 1 ;;
+		*) reject_pr "Could not check the published versions for $1. Retry validation." ;;
+	esac
+}
 all_ids() { find applications -mindepth 2 -maxdepth 2 -type d -printf '%f\n' | sort; }
 
 # Application ids touched by the given paths.
 ids_in() { sed -nE 's#^applications/[^/]/([^/]+)/.*#\1#p' | sort -u; }
 
-check_one() {
+# Load a staged catalog (<dir>/applications/<id>) through Remote's own loader.
+# Remote ships cmd/validate-catalog for this. Cores from before it existed are
+# checked through the program this tool generated until then; drop that
+# fallback once every supported core has the command.
+validate_catalog() {
+	if [ -d "$CORE/backend/cmd/validate-catalog" ]; then
+		(cd "$CORE/backend" && go run ./cmd/validate-catalog "$1")
+		return
+	fi
+	mkdir -p "$CORE/backend/cmd/marketplace-validate"
+	cat >"$CORE/backend/cmd/marketplace-validate/main.go" <<-'GO'
+		package main
+
+		import (
+			"fmt"
+			"os"
+
+			"github.com/futrx-com/remote.futrx.com/internal/integration/containers/applications"
+		)
+
+		func main() {
+			if _, err := applications.NewRegistry(os.DirFS(os.Args[1]), nil); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+		}
+	GO
+	(cd "$CORE/backend" && go run ./cmd/marketplace-validate "$1")
+}
+
+check_one() (
 	local id=$1 dir manifest
 	dir=$(app_dir "$id")
 	manifest=$dir/application.json
@@ -49,53 +89,124 @@ check_one() {
 	[ -d "$CORE/backend" ] || die "Remote core checkout not found at $CORE"
 	local stage
 	stage=$(mktemp -d)
+	trap 'rm -rf -- "$stage"' EXIT
 	mkdir -p "$stage/applications"
 	cp -r "$dir" "$stage/applications/$id"
-	mkdir -p "$CORE/backend/cmd/marketplace-validate"
-	cat >"$CORE/backend/cmd/marketplace-validate/main.go" <<-'GO'
-		package main
-
-		import (
-			"fmt"
-			"os"
-
-			"github.com/futrx-com/remote.futrx.com/internal/integration/containers/applications"
-		)
-
-		func main() {
-			if _, err := applications.NewRegistry(os.DirFS(os.Args[1]), nil); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
-			}
-		}
-	GO
-	(cd "$CORE/backend" && go run ./cmd/marketplace-validate "$stage") || die "$id: rejected by Remote's application loader"
+	validate_catalog "$stage" || die "$id: rejected by Remote's application loader"
 
 	if [ -n "$(find "$dir" -name '*.go' -print -quit)" ]; then
 		rm -rf "$CORE/applications/$id"
 		cp -r "$dir" "$CORE/applications/$id"
-		(cd "$CORE" && go vet "./applications/$id/..." && go test "./applications/$id/...")
+		# Include the backend's own dependency checksums even if the catalog
+		# module hasn't caught up. Keep the workspace outside both modules.
+		(
+			cd "$CORE"
+			# Go compiles private-package tests alongside their source. Only
+			# relocate the mirrored files in this disposable catalog copy.
+			local app="applications/$id"
+			if [[ -d "$app/tests/backend" ]]; then
+				local test
+				while IFS= read -r -d '' test; do
+					mv -- "$test" "$app/${test#"$app/tests/"}"
+				done < <(find "$app/tests/backend" -type f -name '*_test.go' -print0)
+			fi
+			GOTOOLCHAIN=$(go env GOVERSION) go -C "$stage" work init "$PWD" "$PWD/backend"
+			export GOWORK="$stage/go.work"
+			go vet "./applications/$id/..."
+			local flags=()
+			if [[ -d applications/$id/backend ]]; then
+				flags=(-covermode=set -coverpkg="./applications/$id/backend/..." -coverprofile="$stage/go.cover")
+			fi
+			go test "${flags[@]}" "./applications/$id/..."
+		)
 	fi
-	local tests
-	mapfile -t tests < <(find "$dir" -name '*.test.mjs' | sort)
-	((${#tests[@]} == 0)) || node --test "${tests[@]}"
+	local tests=() flags=()
+	if [[ -d $dir/tests ]]; then
+		mapfile -d '' -t tests < <(find "$dir/tests" -type f -name '*.test.mjs' -print0 | sort -z)
+	fi
+	if ((${#tests[@]})); then
+		if [[ -d $dir/ui/scripts ]]; then
+			flags=(--experimental-test-coverage --test-coverage-include="$dir/ui/scripts/**/*.js"
+				--test-reporter=spec --test-reporter-destination=stdout
+				--test-reporter=lcov --test-reporter-destination="$stage/ui.lcov")
+		fi
+		node "${flags[@]}" --test "${tests[@]}"
+	fi
+	node .development/guardrails/coverage.mjs "$dir" "$stage" "${COVERAGE_BASE:-HEAD}"
+)
+
+architecture() {
+	# Omitted files are invisible to the scanner. Never report or prune
+	# their baseline entries as if the contributor had deleted them.
+	if [[ $(git config --bool core.sparseCheckout || true) == true ]]; then
+		local scope=applications arg
+		for arg in "$@"; do
+			if [[ $arg =~ ^[a-z0-9][a-z0-9-]*$ ]]; then scope=$(app_dir "$arg"); fi
+		done
+		if git ls-files -t -- "$scope" | grep '^S ' >/dev/null; then
+			die "sparse checkout omits files under $scope. Check out the whole app and specify its id, or run git sparse-checkout disable for the full catalog."
+		fi
+	fi
+	# Keep parser dependencies in the checker, outside every application.
+	local rules=.development/guardrails
+	if ! cmp -s "$rules/package-lock.json" "$rules/node_modules/.guardrails-lock"; then
+		npm ci --prefix "$rules" --ignore-scripts --no-audit --no-fund >&2
+		cp "$rules/package-lock.json" "$rules/node_modules/.guardrails-lock"
+	fi
+	node "$rules/check.mjs" "$@"
 }
 
 cmd_check() {
-	(($# > 0)) || set -- $(all_ids)
+	if (($# == 0)); then
+		architecture
+		set -- $(all_ids)
+	else
+		for id in "$@"; do architecture "$id"; done
+	fi
 	for id in "$@"; do check_one "$id"; done
 }
 
-cmd_check_pr() {
-	local base=$1 ids
-	ids=$(git diff --name-only "$base"...HEAD | ids_in)
-	[ -n "$ids" ] || { echo "No application changed."; return; }
-	(($(wc -l <<<"$ids") == 1)) || die "a pull request may change only one application (changed: $(echo $ids))"
-	[ -d "$(app_dir "$ids")" ] || { echo "$ids is being removed; nothing to validate."; return; }
-	if [ -n "$(git diff --name-only "$base"...HEAD -- "$(app_dir "$ids")")" ] && published "$ids"; then
-		die "$ids@$(version "$ids") is already published; bump version in application.json"
+# Queue workflows on the upstream default branch even from a fork checkout.
+cmd_ci_pr() {
+	local repo=futrx-com/remote-applications pr numbers failed=0
+	[[ $# == 1 && ( $1 == --all || $1 =~ ^[1-9][0-9]*$ ) ]] || die "usage: tools/marketplace ci-pr <number|--all>"
+	if [[ $1 == --all ]]; then
+		numbers=$(gh api --paginate "repos/$repo/pulls?state=open&base=main&per_page=100" --jq '.[].number')
+		[[ -n $numbers ]] || { echo "No open pull requests targeting main."; return; }
+	else
+		numbers=$(gh api "repos/$repo/pulls/$1" --jq 'select(.state == "open" and .base.ref == "main") | .number')
+		[[ $numbers == "$1" ]] || die "PR #$1 must be open and target main"
 	fi
-	check_one "$ids"
+	while read -r pr; do
+		[[ $pr =~ ^[1-9][0-9]*$ ]] || die "invalid PR number"
+		echo "Requesting validation for #$pr"
+		gh workflow run validate.yml --repo "$repo" --ref main -F "pr=$pr" || failed=1
+	done <<<"$numbers"
+	return "$failed"
+}
+
+# A release-policy failure is a rejection, not an architecture violation.
+reject_pr() {
+	if [[ -n ${ARCHITECTURE_REPORT:-} ]]; then
+		jq --arg reason "$1" '.rejection = $reason' "$ARCHITECTURE_REPORT" >"$ARCHITECTURE_REPORT.tmp"
+		mv "$ARCHITECTURE_REPORT.tmp" "$ARCHITECTURE_REPORT"
+	fi
+	die "$1"
+}
+
+cmd_check_pr() {
+	local base=$1 ids ancestor
+	ancestor=$(git merge-base "$base" HEAD)
+	# Scan every application, including on guardrail-only PRs and removals.
+	ARCHITECTURE_BASE="$ancestor" architecture
+	ids=$(git diff --no-renames --name-only "$base"...HEAD | ids_in)
+	[ -n "$ids" ] || { echo "No application changed."; return; }
+	(($(wc -l <<<"$ids") == 1)) || reject_pr "A pull request may change only one application. Split these changes into separate PRs for $(paste -sd ' ' <<<"$ids")."
+	[ -d "$(app_dir "$ids")" ] || { echo "$ids is being removed; nothing to validate."; return; }
+	if published "$ids"; then
+		reject_pr "$ids@$(version "$ids") is already published. Bump version in application.json."
+	fi
+	COVERAGE_BASE="$ancestor" check_one "$ids"
 }
 
 cmd_plan() {
@@ -176,10 +287,26 @@ cmd_publish() {
 }
 
 case ${1:-} in
+architecture)
+	shift
+	args=() ids=() measure=false
+	for arg in "$@"; do
+		case $arg in
+		--coverage) measure=true ;;
+		--*) args+=("$arg") ;;
+		*) args+=("$arg"); ids+=("$arg") ;;
+		esac
+	done
+	architecture "${args[@]}"
+	if $measure; then
+		if ((${#ids[@]} == 0)); then mapfile -t ids < <(all_ids); fi
+		for id in "${ids[@]}"; do check_one "$id"; done
+	fi ;;
 check) shift; cmd_check "$@" ;;
 check-pr) shift; cmd_check_pr "$@" ;;
+ci-pr) shift; cmd_ci_pr "$@" ;;
 plan) shift; cmd_plan "$@" ;;
 package) shift; cmd_package "$@" ;;
 publish) shift; cmd_publish "$@" ;;
-*) sed -n '2,10p' "$0"; exit 2 ;;
+*) sed -n '2,12p' "$0"; exit 2 ;;
 esac

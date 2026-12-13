@@ -1,28 +1,146 @@
 name: validate
+run-name: Validate PR ${{ github.event.pull_request.number || inputs.pr }} against main
 
 on:
   pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open pull request number targeting main
+        type: number
+        required: true
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: validate-pr-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  validate:
+  # Same-repository PRs can report directly. Forks use workflow_run on main.
+  target:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    outputs:
+      head: ${{ github.event.pull_request.head.sha || steps.target.outputs.head }}
+      repo: ${{ github.event.pull_request.head.repo.full_name || steps.target.outputs.repo }}
+      reporter: ${{ steps.reporter.outputs.sha }}
+    steps:
+      - name: Require the workflow on main
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: exit 1
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      # During rollout main lacks the reporter. Pin its reviewed snapshot
+      # rather than running code from a moving PR head with write access.
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request' && hashFiles('.github/scripts/ci-report.cjs') == ''
+        with:
+          ref: 7164a0249dfd189d0f3ce63ef6bf8154f0d40383
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - id: reporter
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: target
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { prepareDispatch, clearReadyLabel } = require("./.github/scripts/ci-report.cjs");
+            const pr = context.payload.pull_request;
+            if (pr) {
+              await clearReadyLabel({
+                github, context, core, prNumber: pr.number,
+                headSha: pr.head.sha, headRepo: pr.head.repo.full_name,
+              });
+            } else {
+              await prepareDispatch({ github, context, core });
+            }
+
+  validate:
+    needs: target
+    if: >-
+      !cancelled() && (github.event_name == 'pull_request' ||
+      needs.target.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/pull/{0}/head', inputs.pr) || '' }}
           fetch-depth: 0
+          persist-credentials: false
+      - name: Test the selected head merged into the dispatch commit
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          HEAD_SHA: ${{ needs.target.outputs.head }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA" || { echo "PR changed. Run again."; exit 1; }
+          git switch --detach "$GITHUB_SHA"
+          git -c user.name=CI -c user.email=ci@localhost merge --no-ff --no-edit "$HEAD_SHA"
       - uses: actions/checkout@v4
         with:
           repository: futrx-com/remote.futrx
           ref: main
           path: .core
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: .core/backend/go.mod
-          cache-dependency-path: .core/**/go.sum
+          cache: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: tools/marketplace check-pr "origin/$GITHUB_BASE_REF"
+      - name: Prepare Chromium for application browser checks
+        run: |
+          npm install --ignore-scripts --no-save --package-lock=false --no-audit --no-fund playwright@1.62.1
+          node_modules/.bin/playwright install --with-deps chromium
+      - name: Validate the pull request
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+          FUTRX_BROWSER_TEST: "1"
+          ARCHITECTURE_REPORT: ${{ runner.temp }}/architecture.json
+        run: tools/marketplace check-pr "$BASE_SHA"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: architecture-report
+          path: ${{ runner.temp }}/architecture.json
+          if-no-files-found: warn
+          retention-days: 7
+          overwrite: true
+      - name: Test the guardrails, PR reporter and QA workflow
+        if: always()
+        run: |
+          go -C .development/guardrails/backend/architecture test ./...
+          go -C .development/guardrails/backend/architecture vet ./...
+          node --test .development/guardrails/*.test.mjs .github/scripts/*.test.cjs
+          bash .development/qa/qa-push-test.sh
+
+  report:
+    needs: [target, validate]
+    if: >-
+      !cancelled() && needs.target.result == 'success'
+    permissions:
+      actions: read
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: ./.github/workflows/ci-report.yml
+    with:
+      pr: ${{ github.event.pull_request.number || inputs.pr }}
+      reporter: ${{ needs.target.outputs.reporter }}
+      head: ${{ needs.target.outputs.head }}
+      repo: ${{ needs.target.outputs.repo }}
+      rejected: ${{ needs.validate.result != 'success' }}

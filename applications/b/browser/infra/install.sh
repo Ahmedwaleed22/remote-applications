@@ -1,103 +1,50 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Installs Google Chrome, the display it runs headed on and the unprivileged
+# user it runs as. Remote has built /usr/local/bin/remote-browser first and
+# starts the service after this.
 
-# Browser installer. Runs as root inside the project container.
-# Installs the pinned Chrome for Testing build, and an
-# unprivileged `browser` user so Chromium runs with its sandbox enabled.
+export DEBIAN_FRONTEND=noninteractive
+apt=(apt-get -o DPkg::Lock::Timeout=300 -qq)
+sources=/etc/apt/sources.list.d/google-chrome.sources
 
-INSTALL_DIR=/opt/remote-browser
-APP_DIR=/opt/remote-browser
-STATE_DIR=/workspace/.browser
-BROWSER_USER=browser
-
-/usr/bin/node -e 'if (typeof WebSocket !== "function") process.exit(1)'
-
-case "$(uname -m)" in
-  x86_64) CFT_PLATFORM=linux64 ;;
-  aarch64|arm64) CFT_PLATFORM=linux-arm64 ;;
-  *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
-esac
-
-pins="${APP_PACKAGE_DIR:?}/infra/chrome.json"
-CHROME_ARCHIVE="chrome-$CFT_PLATFORM"
-CHROME_VERSION="$(/usr/bin/node -p 'require(process.argv[1]).version' "$pins")"
-CHROME_SHA="$(/usr/bin/node -p 'require(process.argv[1]).sha256[process.argv[2]]' "$pins" "$CFT_PLATFORM")"
-VENDOR_URL="https://github.com/futrx-com/remote-applications/releases/download/browser-chrome-$CHROME_VERSION"
-
-chrome_installed() {
-  [ -x "$INSTALL_DIR/chrome/chrome" ] &&
-    "$INSTALL_DIR/chrome/chrome" --version 2>/dev/null | grep -Fq "Chrome for Testing $CHROME_VERSION"
-}
-
-install_packages() {
-  export DEBIAN_FRONTEND=noninteractive
-  # Wait for the apt/dpkg lock instead of failing when apt-daily is mid-run.
-  local apt="apt-get -o DPkg::Lock::Timeout=300"
-  $apt update -qq
-  $apt install -y -qq \
-    libgtk-3-0t64 libgbm1 libasound2t64 libnss3 libxshmfence1 \
-    curl unzip iproute2 fonts-liberation fonts-noto-core fonts-noto-color-emoji
-
-  # Ubuntu 24.04 ships AppArmor profiles for browser binaries whose network
-  # rules fail to match inside a nested LXD AppArmor namespace, denying every
-  # socket a confined browser creates. Allow network through the profile's
-  # local include, which survives chrome package upgrades.
-  mkdir -p /etc/apparmor.d/local
-  echo "  network," > /etc/apparmor.d/local/chrome
-  if [ -f /etc/apparmor.d/chrome ] && command -v apparmor_parser >/dev/null 2>&1; then
-    apparmor_parser -r /etc/apparmor.d/chrome 2>/dev/null || true
+# Until Chrome is installed and keeps its own repository entry, add Google's
+# repository with Google's signing key, refused unless its primary key is the
+# one Google publishes. apt then verifies Chrome like any other package.
+if [ ! -f "$sources" ]; then
+  key=$(curl -fsSL https://dl.google.com/linux/linux_signing_key.pub)
+  gnupg=$(mktemp -d)
+  fingerprint=$(GNUPGHOME=$gnupg gpg --show-keys --with-colons <<<"$key" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
+  rm -rf "$gnupg"
+  if [ "$fingerprint" != EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796 ]; then
+    echo "refusing Google's signing key: its fingerprint is '$fingerprint'" >&2
+    exit 1
   fi
-}
+  install -d /etc/apt/keyrings
+  printf '%s\n' "$key" > /etc/apt/keyrings/google-chrome.asc
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/google-chrome.asc] https://dl.google.com/linux/chrome/deb/ stable main" \
+    > /etc/apt/sources.list.d/google-chrome.list
+fi
+"${apt[@]}" update
+# Also brings Chrome to the current stable release on every install.
+"${apt[@]}" install -y google-chrome-stable tigervnc-standalone-server matchbox-window-manager \
+  fonts-noto-core fonts-noto-color-emoji
+if [ -f "$sources" ]; then
+  rm -f /etc/apt/sources.list.d/google-chrome.list /etc/apt/keyrings/google-chrome.asc
+fi
 
-install_chrome() {
-  chrome_installed && return 0
-  local stage name url
-  stage="$(mktemp -d)"
-  trap 'rm -rf -- "$stage"' RETURN
-  name="$CHROME_ARCHIVE.zip"
-  url="https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/$CFT_PLATFORM/$name"
-  if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o "$stage/$name" "$url"; then
-    echo "upstream unavailable; downloading $name from the vendored release"
-    curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o "$stage/$name" "$VENDOR_URL/$name"
-  fi
-  printf '%s  %s\n' "$CHROME_SHA" "$stage/$name" | sha256sum -c --quiet
-  unzip -q "$stage/$name" -d "$stage"
-  rm -rf -- "$INSTALL_DIR/chrome"
-  install -d -m 0755 "$INSTALL_DIR"
-  mv "$stage/$CHROME_ARCHIVE" "$INSTALL_DIR/chrome"
-  chmod -R a+rX "$INSTALL_DIR"
-  chrome_installed
+# Chrome policy. Memory Saver unloads tabs that have been in the background
+# for a while and reloads them when they are opened again. Every download,
+# by a person or an agent, goes to /workspace/.browser/downloads without
+# asking, beside the other files agents keep there.
+install -d /etc/opt/chrome/policies/managed
+cat > /etc/opt/chrome/policies/managed/remote-browser.json <<'POLICY'
+{
+  "HighEfficiencyModeEnabled": true,
+  "MemorySaverModeSavings": 1,
+  "DownloadDirectory": "/workspace/.browser/downloads",
+  "PromptForDownloadLocation": false
 }
+POLICY
 
-ensure_user() {
-  if ! id "$BROWSER_USER" >/dev/null 2>&1; then
-    useradd --system --create-home --home-dir /var/lib/browser \
-      --shell /usr/sbin/nologin "$BROWSER_USER"
-  fi
-}
-
-# Reuse logins from a profile left by the retired built-in Agent Browser. Only
-# copied once, and only if the new profile does not exist yet.
-migrate_profile() {
-  local old=/workspace/.browser-gui/profile
-  install -d -o "$BROWSER_USER" -g "$BROWSER_USER" -m 0700 "$STATE_DIR"
-  if [ ! -e "$STATE_DIR/profile" ] && [ -d "$old" ]; then
-    cp -a "$old" "$STATE_DIR/profile"
-    rm -f -- "$STATE_DIR/profile"/Singleton{Lock,Cookie,Socket}
-  fi
-  install -d -m 0700 "$STATE_DIR/profile"
-  chown -R "$BROWSER_USER:$BROWSER_USER" "$STATE_DIR"
-}
-
-install_app() {
-  install -d "$APP_DIR"
-  install -m 0644 "${APP_PACKAGE_DIR:?}/infra/"{server.mjs,screenshot.mjs,websocket.mjs,http_api.mjs,profile-preferences.mjs} "$APP_DIR/"
-  install -m 0755 "$APP_PACKAGE_DIR/infra/"{open-url.mjs,cli.mjs,browser-up.sh} "$APP_DIR/"
-  ln -sf "$APP_DIR/cli.mjs" /usr/local/bin/browser
-}
-
-install_packages
-install_chrome
-ensure_user
-migrate_profile
-install_app
+id browser >/dev/null 2>&1 || useradd --system --shell /usr/sbin/nologin browser

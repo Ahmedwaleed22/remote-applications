@@ -1,0 +1,114 @@
+# Use the base reporter or pinned rollout snapshot. Forks only report via workflow_run.
+# Match the run to an open PR by source repository and current head SHA.
+name: CI report
+
+on:
+  workflow_call:
+    inputs:
+      reporter:
+        required: true
+        type: string
+      pr:
+        required: true
+        type: number
+      head:
+        required: true
+        type: string
+      repo:
+        required: true
+        type: string
+      rejected:
+        required: true
+        type: boolean
+  workflow_run:
+    workflows: [validate]
+    # requested: CI started on a new commit, so `ready to merge` comes off.
+    # completed: label and comment on the result.
+    types: [requested, completed]
+
+permissions: {}
+
+jobs:
+  clear-ready:
+    name: clear ready to merge
+    if: >-
+      github.event.action == 'requested' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name != github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Remove ready to merge until this commit passes
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { clearReadyLabel } = require("./.github/scripts/ci-report.cjs");
+            const run = context.payload.workflow_run;
+            await clearReadyLabel({
+              github,
+              context,
+              core,
+              headSha: run.head_sha,
+              headRepo: run.head_repository?.full_name,
+            });
+
+  report:
+    name: label and comment on the PR
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      github.event.action == 'completed' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name != github.repository &&
+      contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      # Resolving the review threads of fixed problems (a GraphQL mutation) is
+      # refused with only pull-requests: write.
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.reporter || github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: architecture-report
+          path: ${{ runner.temp }}/architecture
+          run-id: ${{ github.event.workflow_run.id || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Label and comment on the pull request
+        uses: actions/github-script@v9
+        env:
+          PR_NUMBER: ${{ inputs.pr }}
+          PR_HEAD: ${{ inputs.head }}
+          PR_REPO: ${{ inputs.repo }}
+          REJECTED: ${{ inputs.rejected }}
+          REPORT_DIR: ${{ runner.temp }}/architecture
+        with:
+          script: |
+            const { reportCiResult } = require("./.github/scripts/ci-report.cjs");
+            const run = context.payload.workflow_run;
+            await reportCiResult({
+              github,
+              context,
+              core,
+              reportDir: process.env.REPORT_DIR,
+              headSha: run?.head_sha ?? process.env.PR_HEAD,
+              headRepo: run?.head_repository?.full_name ?? process.env.PR_REPO,
+              rejected: run ? run.conclusion === "failure" : process.env.REJECTED === "true",
+              runId: run?.id ?? context.runId,
+              prNumber: run ? undefined : Number(process.env.PR_NUMBER),
+            });

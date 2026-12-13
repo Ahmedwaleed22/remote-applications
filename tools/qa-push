@@ -1,0 +1,378 @@
+#!/usr/bin/env bash
+# Push one application from this working tree to a Remote QA server, leaving
+# the Remote build running there untouched.
+#
+# QA keeps Marketplace releases in its package store ($DATA_DIR/app-packages),
+# which Remote loads at startup and which Remote deploys never replace. The
+# working-tree copy takes the release's place there, and the release is set
+# aside for --restore.
+#
+# Once QA has a pushed copy, later pushes update it in place when they can:
+# Remote reads ui/ from disk on every request and rebuilds a host backend from
+# disk whenever its process has exited, and tools/qa-sync/<id>.sh, when there
+# is one, copies container files into running copies. Anything Remote only
+# reads at startup (application.json, skills/, backend/container/) takes a full
+# push: a new version and a Remote restart, which re-provisions running copies.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+usage() {
+	cat <<-'EOF'
+		Usage: tools/qa-push [--full] <id>    push this working tree's <id> to QA
+		       tools/qa-push --restore <id>   put back what QA had before the first push
+		       tools/qa-push --status [<id>]  show which applications on QA are pushed copies
+
+		Only the application changes on QA; the Remote build there is left alone.
+
+		Once QA has a pushed copy, a push updates it in place, in seconds and
+		without restarting Remote:
+		  ui/       served from the new files at once; reload the page
+		  backend/  its process is stopped, and Remote rebuilds it on the next call
+		  infra/    copied into running copies by tools/qa-sync/<id>.sh
+		Otherwise it is a full push: the copy gets version <version>-dev.<hash>,
+		Remote restarts to load it (a few seconds of downtime), and running copies
+		are re-provisioned when application.json or infra/ changed. That happens
+		for the first push, a changed application.json (including its version),
+		skills/ or backend/container/, infra/ without a sync script, and --full.
+
+		Options:
+		  --full        always do a full push
+		  --skip-check  push without running tools/marketplace check first
+		  -h, --help    show this help
+
+		QA settings come from .qa.env (or QA_ENV_FILE), in the format of Remote's
+		.qa.env.example. The check uses the Remote checkout in .core (or CORE).
+	EOF
+}
+
+die() { echo "error: $*" >&2; exit 1; }
+app_dir() { echo "applications/${1:0:1}/$1"; }
+
+mode=push check=1 full=0 id=
+while (($# > 0)); do
+	case $1 in
+		--restore) mode=restore ;;
+		--status) mode=status ;;
+		--full) full=1 ;;
+		--skip-check) check=0 ;;
+		-h | --help) usage; exit 0 ;;
+		-*) usage >&2; exit 2 ;;
+		*) [ -z "$id" ] || die "push one application at a time"; id=$1 ;;
+	esac
+	shift
+done
+if [ -n "$id" ]; then
+	[[ $id =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "$id is not an application id"
+elif [ "$mode" != status ]; then
+	usage >&2
+	exit 2
+fi
+
+QA_ENV_FILE=${QA_ENV_FILE:-.qa.env}
+[ -r "$QA_ENV_FILE" ] || die "missing $QA_ENV_FILE: copy .core/.qa.env.example to .qa.env and fill in your QA server"
+# shellcheck source=/dev/null
+. "$QA_ENV_FILE"
+: "${QA_SSH_HOST:?set QA_SSH_HOST in $QA_ENV_FILE}" "${QA_SSH_KEY:?set QA_SSH_KEY in $QA_ENV_FILE}"
+: "${QA_KNOWN_HOSTS_FILE:?set QA_KNOWN_HOSTS_FILE in $QA_ENV_FILE}" "${QA_PUBLIC_HOST:?set QA_PUBLIC_HOST in $QA_ENV_FILE}"
+QA_SSH_USER=${QA_SSH_USER:-root}
+ssh_args=(-i "$QA_SSH_KEY" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes
+	-o "UserKnownHostsFile=$QA_KNOWN_HOSTS_FILE")
+qa() { ssh "${ssh_args[@]}" "$QA_SSH_USER@$QA_SSH_HOST" "$@"; }
+
+# Runs on QA as: bash -s -- <push|restore|status> <id> [archive version source sync-script full]
+remote_script=$(
+	cat <<'REMOTE'
+set -euo pipefail
+shopt -s nullglob
+umask 077
+mode=$1 id=$2
+[ -z "$id" ] || [[ $id =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "invalid application id" >&2; exit 1; }
+service=remote.futrx.service
+env=$(systemctl show -p Environment "$service" | tr ' ' '\n' | sed 's/^Environment=//')
+data=$(sed -n 's/^DATA_DIR=//p' <<<"$env")
+port=$(sed -n 's/^PORT=//p' <<<"$env")
+data=${data:-/opt/remote.futrx/data} port=${port:-7682}
+store=$data/app-packages
+[ -d "$store/applications" ] || { echo "no application package store at $store" >&2; exit 1; }
+# Releases set aside by a first push. Outside the store, so Remote never loads
+# them, and outside its staging directory, which Remote empties on start.
+saved=$data/app-packages-qa-push
+live=$store/applications/$id
+meta=$store/meta/$id.json
+stage= upload=
+
+trap 'rm -rf -- ${stage:+"$stage"} ${upload:+"$upload"}' EXIT
+
+lock() {
+	mkdir -p "$saved"
+	exec 9>"$saved/.lock"
+	flock -n 9 || { echo "another qa-push is running on this server" >&2; exit 1; }
+	stage=$(mktemp -d "$saved/.stage-XXXXXX")
+}
+pushed() { jq -e '.uploadedBy == "qa-push"' "$1" >/dev/null 2>&1; }
+version_of() { jq -r '.version // "?"' "$1/application.json" 2>/dev/null || echo '?'; }
+# move_package <dir> <meta> <to-dir> <to-meta>: a package's metadata may be missing.
+move_package() {
+	mv -- "$1" "$3"
+	if [ -f "$2" ]; then mv -- "$2" "$4"; fi
+}
+# differs <path> [diff options]: whether the live and staged copies differ there.
+differs() {
+	local path=$1
+	shift
+	[ -e "$live/$path" ] || [ -e "$stage/$id/$path" ] || return 1
+	! diff -rq "$@" "$live/$path" "$stage/$id/$path" >/dev/null 2>&1
+}
+# Installed copies of the application, one "<container> <status>" per line.
+copies() {
+	local file
+	for file in "$data/applications/global.json" "$data/applications/projects/"*.json; do
+		[ ! -f "$file" ] || jq -r --arg id "$id" 'to_entries[].value
+			| select(.applicationId == $id and (.containerName // "") != "")
+			| "\(.containerName)\t\(.status)"' "$file"
+	done
+}
+
+restart() {
+	echo "==> Restarting Remote so it loads the package"
+	systemctl restart "$service" || return 1
+	for _ in $(seq 60); do
+		if curl -fs -o /dev/null --max-time 2 "http://127.0.0.1:$port/"; then
+			systemctl is-active --quiet "$service"
+			return
+		fi
+		sleep 1
+	done
+	return 1
+}
+
+# Why the staged copy cannot replace the live one in place; nothing when it can.
+in_place_blocker() {
+	local version=$1 sync=$2
+	if [ ! -d "$live" ] || ! pushed "$meta"; then echo "QA has no pushed copy yet"; return; fi
+	if [ "$(version_of "$live" | sed 's/-dev\.[0-9a-f]*$//')" != "${version%-dev.*}" ] ||
+		! cmp -s <(jq -S 'del(.version)' "$live/application.json") <(jq -S 'del(.version)' "$stage/$id/application.json"); then
+		echo "application.json changed"
+	elif differs skills; then
+		echo "skills/ changed"
+	elif differs backend/container; then
+		echo "backend/container/ changed"
+	elif [ -z "$sync" ] && differs infra; then
+		echo "infra/ changed and there is no tools/qa-sync/$id.sh"
+	fi
+}
+
+# Stops the host backend processes of the application. Remote treats them as
+# exited and, on the next call, rebuilds the binary from the new source.
+stop_backends() {
+	local link exe pid stopped=0
+	for link in /proc/[0-9]*/exe; do
+		exe=$(readlink "$link" 2>/dev/null) || continue
+		[[ $exe =~ ^$data/applications/bin/$id-[0-9a-f]+( \(deleted\))?$ ]] || continue
+		pid=${link#/proc/}
+		pid=${pid%/exe}
+		if kill "$pid" 2>/dev/null; then stopped=$((stopped + 1)); fi
+	done
+	echo "    backend/: stopped $stopped process(es); Remote rebuilds it on the next call"
+}
+
+# Runs the sync script against every running copy, with APP_PACKAGE_DIR as the
+# application's install script receives it.
+sync_containers() {
+	local script=$1 package=$live container status failed=0
+	if [ -f "$live/infra/payload.tar.gz" ]; then
+		package=$stage/payload
+		mkdir "$package"
+		tar -xzf "$live/infra/payload.tar.gz" --no-same-owner -C "$package"
+	fi
+	while IFS=$'\t' read -r container status; do
+		if [ "$status" != running ]; then
+			echo "    infra/: $container is $status and keeps its files until a full push"
+		elif [ "$(lxc query "/1.0/instances/$container/state" 2>/dev/null | jq -r .status)" != Running ]; then
+			echo "    infra/: $container is not running and keeps its files until a full push"
+		elif CONTAINER=$container APP_PACKAGE_DIR=$package bash -euo pipefail -c "$script"; then
+			echo "    infra/: updated $container"
+		else
+			echo "    infra/: updating $container failed; tools/qa-push --full $id reinstalls it" >&2
+			failed=1
+		fi
+	done < <(copies)
+	return "$failed"
+}
+
+update_in_place() {
+	local source=$1 sync=$2 ui=0 backend=0 infra=0
+	if differs ui; then ui=1; fi
+	if differs backend -x container; then backend=1; fi
+	if differs infra; then infra=1; fi
+	# Remote loaded the live manifest at startup, version included; it stays.
+	cp -p "$live/application.json" "$stage/$id/application.json"
+	jq --arg source "$source" --argjson at "$(date +%s)" '.filename = $source | .uploadedAt = $at' \
+		"$meta" >"$stage/meta.json"
+	mv -- "$live" "$stage/previous"
+	mv -- "$stage/$id" "$live"
+	mv -- "$stage/meta.json" "$meta"
+	echo "==> Updated $id $(version_of "$live") in place, without restarting Remote"
+	if ((ui)); then echo "    ui/: served from the new files now; reload the page"; fi
+	if ((backend)); then stop_backends; fi
+	if ((infra)); then sync_containers "$sync"; fi
+	if ((!ui && !backend && !infra)); then echo "    nothing that runs on QA changed"; fi
+}
+
+full_push() {
+	local version=$1 source=$2 previous=
+	jq --arg v "$version" '.version = $v' "$stage/$id/application.json" >"$stage/manifest.json"
+	mv -- "$stage/manifest.json" "$stage/$id/application.json"
+	# The record Remote keeps for every stored package; uploadedBy marks it as ours.
+	jq -n --slurpfile m "$stage/$id/application.json" --arg source "$source" --argjson at "$(date +%s)" \
+		'$m[0] | {id, name, version, scopes, filename: $source, uploadedAt: $at, uploadedBy: "qa-push"}' \
+		>"$stage/meta.json"
+
+	if [ -d "$live" ]; then
+		previous=$(version_of "$live")
+		move_package "$live" "$meta" "$stage/previous" "$stage/previous.json"
+	fi
+	move_package "$stage/$id" "$stage/meta.json" "$live" "$meta"
+	if ! restart; then
+		echo "Remote did not come back healthy; putting the previous copy back" >&2
+		rm -rf -- "$live"
+		rm -f -- "$meta"
+		if [ -d "$stage/previous" ]; then
+			move_package "$stage/previous" "$stage/previous.json" "$live" "$meta"
+		fi
+		restart || true
+		exit 1
+	fi
+	# The first push sets aside what QA had, normally a Marketplace release.
+	if [ -d "$stage/previous" ] && ! pushed "$stage/previous.json"; then
+		rm -rf -- "${saved:?}/$id"
+		mkdir "$saved/$id"
+		move_package "$stage/previous" "$stage/previous.json" "$saved/$id/application" "$saved/$id/meta.json"
+	fi
+	if [ "$previous" = "$version" ]; then
+		echo "    container side unchanged: ui/ and backend/ reloaded, containers left alone"
+	else
+		echo "    ${previous:-not installed} -> $version: running copies are re-provisioned"
+	fi
+}
+
+push() {
+	local version=$2 source=$3 sync=$4 full=$5 blocker
+	mkdir "$stage/$id"
+	tar -xzf "$upload" --no-same-owner --no-same-permissions -C "$stage/$id"
+	if [ -n "$sync" ]; then sync=$(base64 -d <<<"$sync"); fi
+	if ((full)); then
+		blocker="--full"
+	else
+		blocker=$(in_place_blocker "$version" "$sync")
+	fi
+	if [ -z "$blocker" ]; then
+		update_in_place "$source" "$sync"
+	else
+		echo "==> Full push of $id $version ($blocker)"
+		full_push "$version" "$source"
+	fi
+}
+
+restore() {
+	if ! pushed "$meta"; then
+		echo "    $id on QA is not a pushed copy; nothing to restore"
+		return
+	fi
+	local result
+	move_package "$live" "$meta" "$stage/pushed" "$stage/pushed.json"
+	if [ -d "$saved/$id/application" ]; then
+		move_package "$saved/$id/application" "$saved/$id/meta.json" "$live" "$meta"
+		result="$id $(version_of "$live") is back"
+	else
+		result="$id removed: QA had no copy of it before the first push"
+	fi
+	rm -rf -- "${saved:?}/$id"
+	restart || { echo "Remote did not come back healthy after the restore" >&2; exit 1; }
+	echo "    $result"
+}
+
+status() {
+	local dir app record line found=0
+	for dir in "$store"/applications/*/; do
+		app=$(basename "$dir")
+		[ -z "$id" ] || [ "$app" = "$id" ] || continue
+		found=1
+		record=$store/meta/$app.json
+		if pushed "$record"; then
+			line="pushed $(date -u -d "@$(jq -r .uploadedAt "$record")" '+%F %R UTC') from $(jq -r .filename "$record")"
+			if [ -d "$saved/$app/application" ]; then
+				line+="; --restore brings back $(version_of "$saved/$app/application")"
+			fi
+		else
+			line=release
+		fi
+		printf '%-16s %-24s %s\n' "$app" "$(version_of "$dir")" "$line"
+	done
+	((found)) || echo "$id is not in QA's package store"
+}
+
+shift 2
+case $mode in
+	push) upload=$1; lock; push "$@" ;;
+	restore) lock; restore ;;
+	status) status ;;
+	*) echo "unknown mode $mode" >&2; exit 2 ;;
+esac
+REMOTE
+)
+run_remote() { qa "bash -s -- $(printf '%q ' "$@")" <<<"$remote_script"; }
+
+case $mode in
+	status)
+		run_remote status "$id"
+		exit
+		;;
+	restore)
+		echo "==> Restoring $id on $QA_SSH_USER@$QA_SSH_HOST"
+		run_remote restore "$id"
+		exit
+		;;
+esac
+
+dir=$(app_dir "$id")
+[ -f "$dir/application.json" ] || die "$id: $dir/application.json not found"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+if ((check)); then
+	echo "==> Checking $id"
+	if [ -z "${CORE:-}" ] && [ ! -e .core ]; then
+		git clone --quiet https://github.com/futrx-com/remote.futrx .core
+	fi
+	tools/marketplace check "$id" >"$work/check.log" 2>&1 || {
+		cat "$work/check.log" >&2
+		die "$id did not pass tools/marketplace check (--skip-check pushes anyway)"
+	}
+fi
+
+# Remote re-runs a container-side install only when the version changes, so
+# a full push's version follows exactly what reaches a container: the
+# manifest (service, socket, env) and infra/. backend/container/ has its own
+# build identity, and ui/ and backend/ are reloaded on every restart.
+container=(application.json)
+[ ! -d "$dir/infra" ] || container+=(infra)
+digest=$(cd "$dir" && find "${container[@]}" -type f ! -name '._*' -print0 | LC_ALL=C sort -z |
+	xargs -0 sha256sum | sha256sum | cut -c1-8)
+version=$(jq -er .version "$dir/application.json")-dev.$digest
+state=
+[ -z "$(git status --porcelain -- "$dir")" ] || state=+uncommitted
+source=$(git rev-parse --abbrev-ref HEAD)@$(git rev-parse --short HEAD)$state
+sync=
+if [ -f "tools/qa-sync/$id.sh" ]; then sync=$(base64 -w0 <"tools/qa-sync/$id.sh"); fi
+
+# Marketplace extraction drops ._ files, so a pushed copy does too.
+tar -czf "$work/$id.tar.gz" -C "$dir" --exclude='._*' .
+echo "==> Uploading $id ($source) to $QA_SSH_USER@$QA_SSH_HOST"
+remote_archive=$(qa mktemp /tmp/qa-push.XXXXXX.tar.gz)
+scp -q "${ssh_args[@]}" "$work/$id.tar.gz" "$QA_SSH_USER@$QA_SSH_HOST:$remote_archive"
+run_remote push "$id" "$remote_archive" "$version" "$source" "$sync" "$full"
+
+printf '\n✓ %s is on QA; the Remote build there is unchanged\n' "$id"
+printf '  tools/qa-push --restore %s puts the release back\n' "$id"
+printf '  https://%s/\n' "$QA_PUBLIC_HOST"

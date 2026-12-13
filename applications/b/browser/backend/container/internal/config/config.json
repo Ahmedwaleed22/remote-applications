@@ -1,0 +1,57 @@
+{
+  "ports": {
+    "drawer": 8856,
+    "devtools": 9222,
+    "chrome": 9223
+  },
+  "display": {
+    "number": 99,
+    "width": 1280,
+    "height": 800,
+    "depth": 24
+  },
+  "chrome": {
+    "binary": "/usr/bin/google-chrome-stable",
+    "flags": [
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--restore-last-session",
+      "--start-maximized",
+      "--use-gl=angle",
+      "--use-angle=swiftshader-webgl",
+      "--disable-dev-shm-usage",
+      "--renderer-process-limit=4",
+      "--enable-low-end-device-mode"
+    ]
+  },
+  "session": {
+    "unit": "remote-browser-session",
+    "user": "browser",
+    "stateDir": "/workspace/.browser",
+    "maxTasks": 1200,
+    "startTimeout": "1m",
+    "stopTimeout": "10s",
+    "folders": [
+      "downloads",
+      "screenshots",
+      "recordings",
+      "uploads",
+      "scripts"
+    ]
+  },
+  "idle": {
+    "after": "5m",
+    "checkEvery": "1m"
+  },
+  "drawer": {
+    "maxMessageBytes": 1048576
+  },
+  "rules": {
+    "file": "instructions.md",
+    "maxBytes": 65536
+  },
+  "discovery": {
+    "file": "/root/.config/google-chrome/DevToolsActivePort",
+    "browserPath": "/devtools/browser/remote-browser"
+  }
+}

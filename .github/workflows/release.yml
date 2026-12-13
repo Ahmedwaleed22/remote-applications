@@ -43,9 +43,16 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Prepare Chromium for application browser checks
+        if: steps.plan.outputs.apps != ''
+        run: |
+          npm install --ignore-scripts --no-save --package-lock=false --no-audit --no-fund playwright@1.62.1
+          node_modules/.bin/playwright install --with-deps chromium
       - if: steps.plan.outputs.apps != ''
         env:
+          FUTRX_BROWSER_TEST: "1"
           APPS: ${{ steps.plan.outputs.apps }}
+          COVERAGE_BASE: ${{ github.event.before }}
         run: |
           for id in $APPS; do
             tools/marketplace check "$id"
@@ -70,11 +77,6 @@ jobs:
         with:
           name: packages
           path: dist/
-      - name: Publish pinned Chrome archives for Browser
-        if: contains(format(' {0} ', needs.build.outputs.apps), ' browser ')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: tools/publish-browser-chrome
       - env:
           GH_TOKEN: ${{ github.token }}
           INDEX_SIGNING_KEY: ${{ secrets.INDEX_SIGNING_KEY }}

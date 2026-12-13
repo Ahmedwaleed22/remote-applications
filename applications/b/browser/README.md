@@ -1,119 +1,118 @@
 # Browser
 
-See the [user guide](docs/user-guide.md) and [architecture overview](docs/overview.md).
+One headed Google Chrome per project, shared by people and agents. A person
+uses its real window in the **Browser drawer**, so they can sign in, pass a
+CAPTCHA or take over at any point. Agents use the same Chrome over the Chrome
+DevTools Protocol at `http://127.0.0.1:9222`, with any CDP client. See the
+[user guide](docs/user-guide.md).
 
-Everyone with access to the project's Browser drawer shares one Chromium
-context, including its open tabs and website sign-ins. Each drawer keeps its
-own selected tab. Select an existing tab to see the same page someone else is
-using, or open a new tab to browse alongside them. Navigation and closing a
-tab affect everyone viewing that tab.
-
-The shared context uses Chromium's on-disk profile. Tabs and site sign-ins
-survive viewer disconnects and the Browser's idle shutdown. Everyone with
-access to this Browser can use the same signed-in sites.
-
-## Install and open
-
-1. In Remote, open **Settings → Applications** and install **Browser**
-   in a project. The installer downloads the pinned Chrome for Testing build,
-   and creates the unprivileged `browser` user.
-2. Click the **Browser drawer** globe in a chat in that project. The
-   drawer starts Chromium on first use and connects automatically.
-
-The drawer shows only the page: Chromium streams the active tab through a
-DevTools screencast sized to the drawer, and clicks, scrolling, typing, and
-paste are forwarded back. Chromium's own toolbar and infobars never appear.
-The toolbar offers tabs, address entry and search, navigation, full screen,
-find in page, PNG capture, and current-tab history. Cmd/Ctrl+L selects the
-address, Cmd/Ctrl+R reloads, and Alt+T opens a new tab.
-
-Each viewer starts with sharp JPEG frames sized for their display. Sustained
-slow acknowledgments lower that viewer’s stream quality, and sustained fast
-acknowledgments restore it.
-
-A link that opens a new tab selects it in the drawer that opened it. Tabs
-opened from another drawer or by an agent appear in the tab strip while you
-keep viewing your current tab.
-
-Closing the last tab leaves a blank one, so the context remains ready to use.
-
-The device that most recently opens a tab sets its viewport and rendering
-density, up to 2×. Other viewers see the live page scaled to fit their drawer.
-When the latest viewer leaves, control returns to the most recent viewer still
-on that tab. Tabs without a viewer use a small default viewport.
-
-## Open links from the project terminal
-
-Open the Browser drawer before using the CLI. Agents and terminal commands
-see all shared tabs. Use `browser tabs` and `browser --tab ID` to target the
-intended page. Chat turns can use the sender's selected tab as the CLI default.
-
-```bash
-/opt/remote-browser/open-url.mjs https://example.com/
-BROWSER=/opt/remote-browser/open-url.mjs claude auth login
-```
-
-The second command depends on Claude honoring `BROWSER`. If Claude prints a
-link, paste it into the drawer's address field.
-
-## How it is put together
-
-The viewer is part of Remote's own page: the extension's scripts draw the
-toolbar, tabs and canvas straight into the drawer. There is no separate page,
-iframe, hostname or certificate for the application.
+## How it works
 
 ```mermaid
 flowchart LR
-    Drawer["Drawer UI (in Remote's page)"] -->|"request a connection ticket"| Backend["Browser host backend (Go)"]
-    Drawer -->|"WebSocket"| Remote["Remote (session, membership)"]
-    Remote -->|"relay over the LXD bridge"| Service["Browser service (in the container)"]
-    Service -->|"DevTools, loopback"| Chromium
-    Agent["browser command"] -->|"DevTools, loopback"| Chromium
+    Drawer["Drawer (noVNC)"] -->|"WebSocket"| Relay["Remote socket relay"]
+    Relay -->|":8856"| Service["remote-browser serve"]
+    Agent["CDP client"] -->|"127.0.0.1:9222"| Service
+    Service -->|"vnc.sock"| Xvnc
+    Service -->|"127.0.0.1:9223"| Chrome
+    Chrome --- Xvnc
 ```
 
-- **UI** (`ui/`) sends input and toolbar commands over one socket and receives
-  tab updates and binary JPEG frames on the same connection. It reconnects
-  with backoff after a network interruption.
-- **Host backend** (`backend/`) issues a short-lived, single-use ticket signed
-  with the install's access token.
-- **Service** (`infra/server.mjs`) subscribes to Chromium's tab events. It
-  limits the number of frames in flight and keeps the newest pending frame,
-  so a slow link does not build up a queue of stale images.
+| Part | What it does |
+|---|---|
+| `ui/` | Registers the drawer and the rules panel on the project's settings page (`instructionsPanel.js`, styled by `style/browser.css`), and shows the display with noVNC (`ui/scripts/vendor/novnc/`). It finds the project's running Browser install through Remote's applications API, connects through Remote's socket relay, reconnects when the connection drops and disconnects while the drawer is closed. On touch screens `touchInput.js` turns a swipe into scrolling (with a fling) and a tap into a click, and `keyboardInput.js` opens the on-screen keyboard from the drawer's keyboard button through a hidden text field and types what is entered as key presses. `clipboardInput.js` connects this device's clipboard to the display's on any device: the paste shortcut (Cmd+V on Apple devices, Ctrl+V elsewhere) lets the browser paste into a hidden field, with no permission prompt, and sends the text to Chrome; what Chrome copies is written to this device's clipboard, and when the device refuses, a **Copy to this device** button appears. On Apple devices, Cmd shortcuts reach Chrome as Ctrl ones. Touch screens also get a paste button. |
+| `remote-browser serve` | The manifest service (`internal/service`). Relays the drawer's WebSocket to the display's VNC socket, serves the rules panel on the project's settings page at `/instructions`, and proxies `127.0.0.1:9222` to Chrome; a DevTools connection to any `/devtools/browser/…` path reaches the running Chrome. The first connection of either kind starts the session, which then keeps running. After 5 minutes with nothing connected, and every minute after, it asks the kernel to move the session's memory to swap (`memory.reclaim` on its cgroup). |
+| `remote-browser session` | The transient unit `remote-browser-session` (`internal/session`), run as the `browser` user: TigerVNC's `Xvnc` on `:99` (VNC only on a Unix socket; only copies, not every selection, reach the drawers' clipboards), `matchbox-window-manager` to keep Chrome's window filling the display as it resizes, and Chrome with its sandbox on, `--restore-last-session`, `--enable-low-end-device-mode` and DevTools on `127.0.0.1:9223`. It has no memory or CPU limit, so nothing kills Chrome for its resource use. |
+| `infra/` | `install.sh` adds Google's repository after checking its key with `gpg` and installs Chrome, the display packages, a Chrome policy that turns on Memory Saver, and the `browser` user; `preinstall.sh` stops Chrome and retires versions before 0.7; `uninstall.sh` removes Chrome and its repository. |
 
-## Chromium, sandbox, and profile
+The profile is `/workspace/.browser/profile`, so sign-ins survive container
+replacement. Remote gives the workspace back to root whenever the container
+starts, so each session start hands the profile to the `browser` user again.
+Session logs are in `journalctl -u remote-browser-session`.
 
-Headless Chromium runs as the unprivileged `browser` user with its sandbox
-**on**, supervised by `browser-chrome` with a 1.5 GB memory cap and a two-core
-CPU cap. Its DevTools port listens on
-`127.0.0.1:9222` only, and agents drive the same instance through it.
+## Agents: one browser, their files, the project's rules
 
-Chromium's default profile is `/workspace/.browser/profile` and survives
-container replacement. Browser restores the last session on startup so session
-cookies and open tabs survive the idle shutdown. Remote re-owns the workspace
-to container root whenever a project container launches, so the launcher gives
-the profile back to the `browser` user on every start. On first install a
-profile left by the retired built-in Agent Browser
-(`/workspace/.browser-gui/profile`) is copied there.
+- **The only browser.** The skill tells agents to use this Chrome for all web
+  work and no other browser, browser tool or browser skill. The service also
+  writes `/root/.config/google-chrome/DevToolsActivePort`, where tools that
+  find a running Chrome on their own look (Gemini's built-in browser helper
+  does), naming port 9222, so those tools attach here instead of failing.
+- **Their files.** Everything agents make or fetch with the browser stays in
+  `/workspace/.browser`: `downloads/` (Chrome's download directory, set by
+  policy, for people and agents alike), `screenshots/`, `recordings/`,
+  `uploads/` (Chrome runs as `browser` and can always read it) and `scripts/`.
+  The session creates the folders; the skill tells agents to use them.
+- **The project's rules.** The skill carries Browser's default rules for
+  sign-ins, checks and changes. People can replace them for their project in
+  **Project settings → Settings → Browser instructions for agents**, which
+  loads and saves them through the running Browser; the text is kept in
+  `/workspace/.browser/instructions.md`, which the skill tells agents to read
+  first. Clearing it, or saving the defaults, goes back to the default rules.
+  Global rules, for every project, are not built yet.
 
-If Chromium's sandbox cannot start on a host (for example unprivileged user
-namespaces are disabled), the launcher logs the reason to
-`/workspace/.browser/browser.log`. Running
-`touch /workspace/.browser/allow-no-sandbox` then starts Chromium
-without the sandbox; do this only where the container is the sole boundary.
+## Configuration
 
-## Updating Chrome
+The container program's settings are in
+[`backend/container/internal/config/config.json`](backend/container/internal/config/config.json),
+built into `remote-browser`; a change takes effect when Remote rebuilds it on
+the next install. It holds the ports (drawer 8856, DevTools 9222, Chrome's
+own 9223), the display (`:99`, 1280×800 until a drawer resizes it, depth 24),
+Chrome's binary and flags, the session unit, user, profile directory, task
+limit and start/stop timeouts, the idle time before memory is reclaimed, and
+the largest message a drawer may send. Unknown or missing settings stop the
+program at start, and the catalog tests check that `application.json`, the
+skill and the install scripts agree with it.
 
-Set the Chrome for Testing version and both Linux archive SHA-256 values in
-[infra/chrome.json](infra/chrome.json), run `bash infra/build-payload.sh` from
-the Browser directory, and bump the Browser version in `application.json`.
-Before publishing Browser, the marketplace release workflow verifies or creates
-the `browser-chrome-<version>` mirror. The installer checks the same digest
-whether it downloads from Google or falls back to the marketplace mirror.
+The drawer's settings are in [`ui/config.json`](ui/config.json), which the UI
+imports as a JSON module and Remote serves with it: the drawer's default and
+smallest width, whether the display follows the drawer's size
+(`display.resizeToDrawer`, which also decides the size agents see) and is
+scaled to fit, the reconnect delays, and touch tuning (Chrome's scroll per
+wheel step, how far a tap may move, the fling's friction). It is a separate
+file because Remote serves the browser only what is in `ui/` and builds only
+`backend/container/` into the program; the UI tests check it.
 
-## Lifecycle
+The packages, signing key and Memory Saver policy stay in `infra/install.sh`.
 
-Remote supervises the service as `remote-browser.service`, listening on port
-8856 inside the container for the authenticated socket relay. The launcher is `/opt/remote-browser/browser-up.sh`
-(`start|stop|restart|status`). The app stops Chromium after 20 minutes with no
-request to the service and no open DevTools connection. Uninstalling stops it and
-removes application files and the Chrome install; the profile is preserved.
+## Memory
+
+Chrome is never stopped or killed to save memory. Three things keep it small:
+
+- **Idle reclaim.** With nothing connected for 5 minutes, the session's memory
+  moves to swap while Chrome keeps running; the next use pages back what it
+  needs, which takes about a second. Measured with three pages open: 363 MB
+  down to 22 MB. Without swap on the host, only cached files can move.
+- **Low-end-device mode** uses Chrome's memory settings for small devices:
+  10-15% less with pages open, with the same rendering.
+- **Memory Saver** (policy `/etc/opt/chrome/policies/managed/remote-browser.json`,
+  "Balanced") unloads tabs that have sat in the background for a while; they
+  reload when opened. Chrome shows its settings as managed by your
+  organization because of this policy.
+
+## Chrome and its updates
+
+`google-chrome-stable` is the Chrome people use, so sites see an ordinary
+browser. The install downloads Google's signing key and refuses it unless its
+primary key is `EB4C 1BFD 4F04 2F6D DDCC EC91 7721 F63B D38B 4796`; apt then
+verifies Chrome like any other package. Once installed, the package keeps its
+own repository entry and key. Every install and upgrade of Browser brings
+Chrome to the current stable release.
+
+## Security
+
+Outside the container, the only way in is Remote's socket relay, which checks
+the viewer's session and project membership. Nothing else can reach the
+drawer's port: Remote gives every project container port isolation on the LXD
+bridge (its `futrx-workspace` profile), so other projects' containers cannot
+connect, and the service needs no ticket or secret of its own. Browser relies
+on that: on a Remote without bridge port isolation, other project containers
+could open the drawer's port directly.
+Inside the container everything is trusted: any process can use the DevTools
+port and the display, and with them the signed-in sites. That is what lets
+agents work in the person's sessions.
+
+## Upgrading from 0.6
+
+The install stops the old headless Chrome and removes Chrome for Testing, the
+Node service and the `browser` command; the next connection starts Google
+Chrome with the same profile.

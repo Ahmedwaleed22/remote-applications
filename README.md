@@ -2,6 +2,9 @@
 
 Reviewed applications for [remote.futrx](https://github.com/futrx-com/remote.futrx).
 
+See the [development guide](.development/README.md) for architecture rules,
+local setup and QA, and [Contributing](CONTRIBUTING.md) for pull requests.
+
 ## Submit an application
 
 1. Fork this repository.
@@ -20,13 +23,30 @@ cannot be changed.
 
 ## Check locally (optional)
 
-Pull requests are checked automatically. To run the same checks first (needs Go
-and Node.js):
+Working on one application? Follow the [sparse checkout guide](.development/setup/README.md#work-on-one-application)
+to fetch only the application and tools you need. After setup, run the checks
+with your application id.
 
 ```sh
-git clone https://github.com/futrx-com/remote.futrx .core
-tools/marketplace check <id>
+tools/marketplace architecture code-server
+tools/marketplace check code-server
 ```
+
+## Develop on your own QA server
+
+Follow the [QA setup guide](.development/qa/README.md) to configure SSH in
+the ignored `.qa.env` file. Then try your local edits on a dedicated Remote
+server without committing, publishing a release or rebuilding Remote.
+
+```sh
+tools/qa-push --status
+tools/qa-push code-server
+tools/qa-push --restore code-server
+```
+
+Replace `code-server` with your application id. The first push saves any existing
+release and restarts Remote. Repeat the push after edits. UI and host backend
+changes normally update in place. Restore when finished.
 
 ## After you submit
 
